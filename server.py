@@ -84,7 +84,35 @@ def public_user(user: dict) -> dict:
 
 
 def public_tenant(tenant: dict) -> dict:
-    return {k: v for k, v in tenant.items() if k != "_id"}
+    public = {k: v for k, v in tenant.items() if k not in ("_id", "evolution_phones")}
+    public["evolution_phones"] = [
+        {k: v for k, v in phone.items() if k != "wavoip_token"}
+        for phone in tenant.get("evolution_phones", [])
+    ]
+    return public
+
+
+def tenant_phones(tenant: dict) -> list:
+    phones = tenant.get("evolution_phones") or []
+    if phones:
+        return phones
+    legacy = (tenant or {}).get("evolution_instance_name") or ""
+    return [{"id": legacy, "instance_name": legacy, "label": legacy, "wavoip_token": ""}] if legacy else []
+
+
+def user_phone_ids(user: dict, tenant: dict) -> set:
+    if user.get("role") == "admin":
+        return {p["id"] for p in tenant_phones(tenant)}
+    allowed = user.get("phone_ids")
+    if allowed is None:  # Existing agents retain access to the original linked phone.
+        return {p["id"] for p in tenant_phones(tenant)[:1]}
+    return set(allowed)
+
+
+def phone_for_conversation(tenant: dict, conv: dict) -> dict:
+    phones = tenant_phones(tenant)
+    phone_id = conv.get("phone_id")
+    return next((p for p in phones if p["id"] == phone_id), phones[0] if phones else {})
 
 
 async def get_current_user(creds: HTTPAuthorizationCredentials = Depends(security)):
@@ -132,6 +160,18 @@ class TenantPatch(BaseModel):
     evolution_instance_name: Optional[str] = None
 
 
+class PhoneInput(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    instance_name: str = Field(min_length=1, max_length=120)
+    wavoip_token: Optional[str] = ""
+
+
+class NewConversationInput(BaseModel):
+    phone: str = Field(min_length=5, max_length=30)
+    name: Optional[str] = ""
+    phone_id: Optional[str] = None
+
+
 class LoginInput(BaseModel):
     email: EmailStr
     password: str
@@ -161,6 +201,10 @@ class ContactPatch(BaseModel):
 
 class RolePatch(BaseModel):
     role: str
+
+
+class PhoneAccessPatch(BaseModel):
+    phone_ids: List[str]
 
 
 # ---------- Auth ----------
@@ -330,6 +374,7 @@ def normalize_events(payload) -> list:
                     "filename": media.get("filename"),
                     "external_id": msg.get("id"),
                     "timestamp": msg.get("timestamp"),
+                    "instance_name": payload.get("instance"),
                 })
     # Evolution API messages.upsert format. Depending on the Evolution version,
     # the event data is either the payload itself or nested under `data`.
@@ -366,6 +411,7 @@ def normalize_events(payload) -> list:
             "timestamp": evo.get("messageTimestamp"),
             "from_me": bool(key.get("fromMe")),
             "evolution_message": evo,
+            "instance_name": payload.get("instance") or evo.get("instance"),
         })
         return events
 
@@ -426,8 +472,9 @@ async def store_inbound(tenant_id: str, ev: dict):
     media_url = ev.get("media_url")
     media_base64 = ev.get("media_base64")
     if ev.get("type") in {"image", "video", "audio", "document"} and not media_base64 and ev.get("evolution_message"):
-        tenant = await db.tenants.find_one({"id": tenant_id}, {"evolution_instance_name": 1, "_id": 0})
-        instance = (tenant or {}).get("evolution_instance_name")
+        tenant = await db.tenants.find_one({"id": tenant_id})
+        phone = next((p for p in tenant_phones(tenant or {}) if p.get("instance_name") == ev.get("instance_name")), None)
+        instance = (phone or {}).get("instance_name") or (tenant or {}).get("evolution_instance_name")
         if instance:
             try:
                 media_resp = await evolution_request(
@@ -441,6 +488,7 @@ async def store_inbound(tenant_id: str, ev: dict):
                 logger.warning("Could not download inbound media from Evolution: %s", exc.detail)
     if media_base64:
         media_url = save_base64_media(media_base64, ev.get("filename") or ev["type"], ev.get("mimetype")) or media_url
+        media_base64 = None  # Keep large media out of Mongo; the saved file is served from uploads.
     contact = await db.contacts.find_one({"tenant_id": tenant_id, "phone": phone})
     if not contact:
         contact = {
@@ -451,10 +499,14 @@ async def store_inbound(tenant_id: str, ev: dict):
     elif ev.get("name") and contact.get("name") == phone:
         await db.contacts.update_one({"id": contact["id"]}, {"$set": {"name": ev["name"]}})
         contact["name"] = ev["name"]
-    conv = await db.conversations.find_one({"tenant_id": tenant_id, "contact_id": contact["id"]})
+    tenant = await db.tenants.find_one({"id": tenant_id})
+    phone_record = next((p for p in tenant_phones(tenant or {}) if p.get("instance_name") == ev.get("instance_name")), None)
+    phone_id = (phone_record or {}).get("id") or (tenant or {}).get("evolution_instance_name") or ""
+    conv = await db.conversations.find_one({"tenant_id": tenant_id, "contact_id": contact["id"], "phone_id": phone_id})
     if not conv:
         conv = {
             "id": str(uuid.uuid4()), "tenant_id": tenant_id, "contact_id": contact["id"],
+            "phone_id": phone_id,
             "status": "open", "assigned_to": None, "unread_count": 0, "created_at": created,
         }
         await db.conversations.insert_one(conv)
@@ -465,6 +517,7 @@ async def store_inbound(tenant_id: str, ev: dict):
         "media_url": media_url, "media_base64": media_base64, "caption": ev.get("caption"),
         "filename": ev.get("filename"), "mimetype": ev.get("mimetype"),
         "external_id": ev.get("external_id"),
+        "phone_id": phone_id,
         "author_name": ev.get("name") if from_me else None, "created_at": created,
     }
     await db.messages.insert_one(msg)
@@ -497,6 +550,19 @@ async def inbound_webhook(tenant_id: str, request: Request):
         payload = await request.json()
     except Exception:
         raise HTTPException(400, "Invalid JSON body")
+    event_name = str(payload.get("event") or "").lower().replace("_", ".")
+    if event_name.endswith("messages.delete"):
+        data = payload.get("data") or {}
+        keys = data.get("keys") if isinstance(data, dict) else None
+        if not isinstance(keys, list):
+            keys = [data.get("key") or data] if isinstance(data, dict) else []
+        ids = [k.get("id") for k in keys if isinstance(k, dict) and k.get("id")]
+        if ids:
+            await db.messages.update_many(
+                {"tenant_id": tenant_id, "external_id": {"$in": ids}},
+                {"$set": {"deleted_at": utcnow(), "deleted_on_whatsapp": True}},
+            )
+        return {"status": "ok", "deleted": len(ids)}
     events = normalize_events(payload)
     stored = []
     for ev in events:
@@ -504,6 +570,149 @@ async def inbound_webhook(tenant_id: str, request: Request):
         if msg:
             stored.append(msg)
     return {"status": "ok", "received": len(stored)}
+
+
+@api_router.get("/deleted-messages")
+async def list_deleted_messages(user=Depends(require_admin)):
+    messages = await db.messages.find(
+        {"tenant_id": user["tenant_id"], "deleted_on_whatsapp": True}, {"_id": 0, "media_base64": 0}
+    ).sort("deleted_at", -1).to_list(1000)
+    contacts = {c["id"]: c for c in await db.contacts.find({"tenant_id": user["tenant_id"]}, {"_id": 0}).to_list(5000)}
+    for message in messages:
+        contact = contacts.get(message.get("contact_id"), {})
+        message["contact_name"] = contact.get("name")
+        message["contact_phone"] = contact.get("phone")
+    return messages
+
+
+@api_router.get("/analytics")
+async def inbox_analytics(user=Depends(get_current_user)):
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    allowed = list(user_phone_ids(user, tenant or {}))
+    match = {"tenant_id": user["tenant_id"], "phone_id": {"$in": allowed}}
+    total = await db.conversations.count_documents(match)
+    by_status = {status: await db.conversations.count_documents({**match, "status": status}) for status in STATUSES}
+    by_agent = await db.conversations.aggregate([
+        {"$match": {**match, "assigned_to": {"$ne": None}}},
+        {"$group": {"_id": "$assigned_to", "count": {"$sum": 1}}},
+    ]).to_list(500)
+    inbound = await db.messages.count_documents({"tenant_id": user["tenant_id"], "phone_id": {"$in": allowed}, "direction": "inbound"})
+    outbound = await db.messages.count_documents({"tenant_id": user["tenant_id"], "phone_id": {"$in": allowed}, "direction": "outbound"})
+    people = await tenant_users_map(user["tenant_id"])
+    return {"total_conversations": total, "by_status": by_status, "inbound_messages": inbound,
+            "outbound_messages": outbound,
+            "by_agent": [{"id": row["_id"], "name": people.get(row["_id"], {}).get("name", "Unknown"), "count": row["count"]} for row in by_agent]}
+
+
+@api_router.get("/tenant/phones")
+async def list_phones(user=Depends(get_current_user)):
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    result = []
+    for phone in tenant_phones(tenant or {}):
+        item = {k: v for k, v in phone.items() if k != "wavoip_token"}
+        item["wavoip_configured"] = bool(phone.get("wavoip_token"))
+        item["allowed"] = phone["id"] in user_phone_ids(user, tenant or {})
+        result.append(item)
+    return result
+
+
+@api_router.post("/tenant/phones")
+async def add_phone(data: PhoneInput, request: Request, admin=Depends(require_admin)):
+    tenant = await db.tenants.find_one({"id": admin["tenant_id"]})
+    phones = tenant_phones(tenant or {})
+    if any(p.get("instance_name") == data.instance_name for p in phones):
+        raise HTTPException(409, "That Evolution instance is already connected")
+    await ensure_evolution_instance(data.instance_name)
+    phone = {"id": str(uuid.uuid4()), "label": data.label.strip(), "instance_name": data.instance_name.strip(),
+             "wavoip_token": (data.wavoip_token or "").strip()}
+    await db.tenants.update_one({"id": admin["tenant_id"]}, {"$set": {"evolution_phones": [*phones, phone]}})
+    try:
+        await configure_evolution_webhook(phone["instance_name"], admin["tenant_id"], request)
+    except HTTPException as exc:
+        logger.warning("Webhook setup failed for added phone: %s", exc.detail)
+    if phone["wavoip_token"]:
+        await evolution_request("POST", f"/settings/set/{phone['instance_name']}", {"wavoipToken": phone["wavoip_token"]})
+    return {"id": phone["id"], "label": phone["label"], "instance_name": phone["instance_name"],
+            "wavoip_configured": bool(phone["wavoip_token"])}
+
+
+@api_router.patch("/tenant/phones/{phone_id}")
+async def update_phone(phone_id: str, data: PhoneInput, admin=Depends(require_admin)):
+    tenant = await db.tenants.find_one({"id": admin["tenant_id"]})
+    phones = tenant_phones(tenant or {})
+    target = next((p for p in phones if p["id"] == phone_id), None)
+    if not target:
+        raise HTTPException(404, "Phone connection not found")
+    token = (data.wavoip_token or "").strip() or target.get("wavoip_token", "")
+    updated = [{**p, "label": data.label.strip(), "wavoip_token": token} if p["id"] == phone_id else p for p in phones]
+    await db.tenants.update_one({"id": admin["tenant_id"]}, {"$set": {"evolution_phones": updated}})
+    if token:
+        await evolution_request("POST", f"/settings/set/{target['instance_name']}", {"wavoipToken": token})
+    return {"id": phone_id, "label": data.label.strip(), "instance_name": target["instance_name"], "wavoip_configured": bool(token)}
+
+
+@api_router.get("/tenant/phones/{phone_id}/call-token")
+async def phone_call_token(phone_id: str, user=Depends(get_current_user)):
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    if phone_id not in user_phone_ids(user, tenant or {}):
+        raise HTTPException(403, "You do not have access to this phone")
+    phone = next((p for p in tenant_phones(tenant or {}) if p["id"] == phone_id), None)
+    if not phone or not phone.get("wavoip_token"):
+        raise HTTPException(400, "Voice calling is not configured for this phone")
+    return {"token": phone["wavoip_token"], "phone_id": phone_id}
+
+
+@api_router.get("/conversations/{cid}/call-config")
+async def conversation_call_config(cid: str, user=Depends(get_current_user)):
+    conv, contact, instance = await resolve_conversation_context(cid, user)
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    phone = phone_for_conversation(tenant or {}, conv)
+    if not phone.get("wavoip_token"):
+        raise HTTPException(400, "Voice calling is not configured for this phone")
+    return {"token": phone["wavoip_token"], "phone": re.sub(r"\D", "", contact.get("phone", "")), "label": phone.get("label")}
+
+
+@api_router.delete("/tenant/phones/{phone_id}")
+async def remove_phone(phone_id: str, admin=Depends(require_admin)):
+    tenant = await db.tenants.find_one({"id": admin["tenant_id"]})
+    phones = tenant_phones(tenant or {})
+    if len(phones) <= 1:
+        raise HTTPException(400, "Keep at least one connected phone")
+    if not any(p["id"] == phone_id for p in phones):
+        raise HTTPException(404, "Phone connection not found")
+    await db.tenants.update_one({"id": admin["tenant_id"]}, {"$set": {"evolution_phones": [p for p in phones if p["id"] != phone_id]}})
+    await db.users.update_many({"tenant_id": admin["tenant_id"]}, {"$pull": {"phone_ids": phone_id}})
+    return {"status": "removed"}
+
+
+@api_router.post("/conversations/new")
+async def start_conversation(data: NewConversationInput, user=Depends(get_current_user)):
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    phones = [p for p in tenant_phones(tenant or {}) if p["id"] in user_phone_ids(user, tenant or {})]
+    if not phones:
+        raise HTTPException(400, "No phone number is assigned to your account")
+    selected = next((p for p in phones if p["id"] == data.phone_id), phones[0])
+    if data.phone_id and selected["id"] != data.phone_id:
+        raise HTTPException(403, "You do not have access to that phone")
+    phone = re.sub(r"\D", "", data.phone)
+    if len(phone) < 5:
+        raise HTTPException(400, "Enter a valid phone number with country code")
+    contact = await db.contacts.find_one({"tenant_id": user["tenant_id"], "phone": phone})
+    if not contact:
+        contact = {"id": str(uuid.uuid4()), "tenant_id": user["tenant_id"], "phone": phone,
+                   "name": (data.name or "").strip() or phone, "labels": [], "notes": "", "created_at": utcnow()}
+        await db.contacts.insert_one(contact)
+    conv = await db.conversations.find_one({"tenant_id": user["tenant_id"], "contact_id": contact["id"], "phone_id": selected["id"]})
+    if not conv:
+        conv = {"id": str(uuid.uuid4()), "tenant_id": user["tenant_id"], "contact_id": contact["id"],
+                "phone_id": selected["id"], "status": "open", "assigned_to": user["id"], "unread_count": 0,
+                "created_at": utcnow(), "updated_at": utcnow(), "last_message_at": utcnow(), "last_message_preview": "New conversation"}
+        await db.conversations.insert_one(conv)
+    return {"id": conv["id"], "contact_name": contact["name"],
+            "contact_phone": contact["phone"] if user.get("role") == "admin" else mask_phone(phone),
+            "contact_id": contact["id"], "contact_labels": contact.get("labels", []), "phone_id": selected["id"],
+            "status": conv.get("status", "open"), "assigned_to": conv.get("assigned_to"), "unread_count": 0,
+            "last_message_preview": conv.get("last_message_preview", "New conversation"), "last_message_at": conv.get("last_message_at")}
 
 
 @api_router.post("/tenant/evolution/sync-history")
@@ -536,7 +745,9 @@ async def tenant_users_map(tenant_id: str):
 
 @api_router.get("/conversations")
 async def list_conversations(status: Optional[str] = None, search: Optional[str] = None, user=Depends(get_current_user)):
-    q = {"tenant_id": user["tenant_id"]}
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    allowed_phone_ids = user_phone_ids(user, tenant or {})
+    q = {"tenant_id": user["tenant_id"], "phone_id": {"$in": list(allowed_phone_ids)}}
     if status in STATUSES:
         q["status"] = status
     convs = await db.conversations.find(q, {"_id": 0}).sort("last_message_at", -1).to_list(500)
@@ -567,6 +778,9 @@ async def get_conversation(cid: str, user=Depends(get_current_user)):
     conv = await db.conversations.find_one({"id": cid, "tenant_id": user["tenant_id"]}, {"_id": 0})
     if not conv:
         raise HTTPException(404, "Conversation not found")
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    if conv.get("phone_id") not in user_phone_ids(user, tenant or {}):
+        raise HTTPException(404, "Conversation not found")
     contact = await db.contacts.find_one({"id": conv["contact_id"]}, {"_id": 0})
     users = await tenant_users_map(user["tenant_id"])
     if contact and user["role"] != "admin":
@@ -581,27 +795,50 @@ async def get_messages(cid: str, user=Depends(get_current_user)):
     conv = await db.conversations.find_one({"id": cid, "tenant_id": user["tenant_id"]})
     if not conv:
         raise HTTPException(404, "Conversation not found")
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    if conv.get("phone_id") not in user_phone_ids(user, tenant or {}):
+        raise HTTPException(404, "Conversation not found")
     await db.conversations.update_one({"id": cid}, {"$set": {"unread_count": 0}})
-    return await db.messages.find(
+    messages = await db.messages.find(
         {"conversation_id": cid, "tenant_id": user["tenant_id"]}, {"_id": 0, "media_base64": 0}
     ).sort("created_at", 1).to_list(2000)
+    if user.get("role") != "admin":
+        for message in messages:
+            if message.get("deleted_on_whatsapp"):
+                message.update({"text": "This message was deleted", "caption": None, "media_url": None, "filename": None})
+    return messages
 
 
 @api_router.get("/messages/{message_id}/media")
 async def download_message_media(message_id: str, user=Depends(get_current_user)):
     message = await db.messages.find_one(
         {"id": message_id, "tenant_id": user["tenant_id"]},
-        {"_id": 0, "media_base64": 1, "mimetype": 1, "filename": 1},
+        {"_id": 0, "media_base64": 1, "media_url": 1, "mimetype": 1, "filename": 1, "conversation_id": 1},
     )
-    if not message or not message.get("media_base64"):
+    if not message:
         raise HTTPException(404, "Attachment is no longer available")
-    encoded = message["media_base64"]
-    if encoded.startswith("data:") and "," in encoded:
-        encoded = encoded.split(",", 1)[1]
-    try:
-        content = base64.b64decode(encoded)
-    except (ValueError, TypeError):
+    conv = await db.conversations.find_one({"id": message.get("conversation_id"), "tenant_id": user["tenant_id"]})
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    if not conv or conv.get("phone_id") not in user_phone_ids(user, tenant or {}):
         raise HTTPException(404, "Attachment is no longer available")
+    if user.get("role") != "admin":
+        deleted = await db.messages.find_one({"id": message_id, "tenant_id": user["tenant_id"], "deleted_on_whatsapp": True}, {"_id": 1})
+        if deleted:
+            raise HTTPException(404, "Attachment is no longer available")
+    if message.get("media_base64"):
+        encoded = message["media_base64"]
+        if encoded.startswith("data:") and "," in encoded:
+            encoded = encoded.split(",", 1)[1]
+        try:
+            content = base64.b64decode(encoded)
+        except (ValueError, TypeError):
+            raise HTTPException(404, "Attachment is no longer available")
+    else:
+        name = Path((message.get("media_url") or "").split("?")[0]).name
+        path = UPLOAD_DIR / name
+        if not name or not path.is_file():
+            raise HTTPException(404, "Attachment is no longer available")
+        content = path.read_bytes()
     filename = (message.get("filename") or "attachment").replace("\"", "")
     return Response(
         content=content,
@@ -614,6 +851,9 @@ async def download_message_media(message_id: str, user=Depends(get_current_user)
 async def update_conversation(cid: str, data: ConversationPatch, user=Depends(get_current_user)):
     conv = await db.conversations.find_one({"id": cid, "tenant_id": user["tenant_id"]})
     if not conv:
+        raise HTTPException(404, "Conversation not found")
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    if conv.get("phone_id") not in user_phone_ids(user, tenant or {}):
         raise HTTPException(404, "Conversation not found")
     updates = {"updated_at": utcnow()}
     if data.status is not None:
@@ -654,7 +894,11 @@ async def resolve_conversation_context(cid: str, user: dict):
         raise HTTPException(404, "Conversation not found")
     contact = await db.contacts.find_one({"id": conv["contact_id"]})
     tenant = await db.tenants.find_one({"id": user["tenant_id"]})
-    instance = (tenant or {}).get("evolution_instance_name")
+    allowed = user_phone_ids(user, tenant or {})
+    if conv.get("phone_id") not in allowed:
+        raise HTTPException(404, "Conversation not found")
+    phone = phone_for_conversation(tenant or {}, conv)
+    instance = phone.get("instance_name") or (tenant or {}).get("evolution_instance_name")
     if not instance:
         raise HTTPException(400, "No Evolution instance configured. Set the instance name in Settings.")
     return conv, contact, instance
@@ -667,6 +911,7 @@ async def record_outbound(user, conv, contact, mtype, text=None, media_url=None,
         "type": mtype, "text": text, "media_url": media_url, "media_base64": media_base64, "caption": caption,
         "filename": filename, "mimetype": mimetype, "external_id": external_id,
         "author_id": user["id"], "author_name": user["name"], "created_at": utcnow(),
+        "phone_id": conv.get("phone_id"),
     }
     await db.messages.insert_one(msg)
     preview = f"You: {text or caption or f'[{mtype.capitalize()}]'}"
@@ -710,7 +955,7 @@ async def send_file_message(cid: str, file: UploadFile = File(...), caption: str
             "media": b64, "fileName": fname, "filename": fname, "caption": caption or "",
         }, timeout=30.0)
         mtype = mediatype
-    return await record_outbound(user, conv, contact, mtype, media_url=saved_url, media_base64=b64, caption=caption or None, filename=fname, mimetype=mime, external_id=(resp.get("key") or {}).get("id"))
+    return await record_outbound(user, conv, contact, mtype, media_url=saved_url, caption=caption or None, filename=fname, mimetype=mime, external_id=(resp.get("key") or {}).get("id"))
 
 
 @api_router.post("/conversations/{cid}/send-link")
@@ -744,9 +989,15 @@ async def send_link_message(cid: str, data: SendLinkInput, user=Depends(get_curr
 
 @api_router.get("/contacts")
 async def list_contacts(search: Optional[str] = None, user=Depends(get_current_user)):
-    contacts = await db.contacts.find({"tenant_id": user["tenant_id"]}, {"_id": 0}).sort("created_at", -1).to_list(5000)
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    visible_convs = await db.conversations.find(
+        {"tenant_id": user["tenant_id"], "phone_id": {"$in": list(user_phone_ids(user, tenant or {}))}},
+        {"contact_id": 1, "_id": 0},
+    ).to_list(5000)
+    visible_contact_ids = list({c["contact_id"] for c in visible_convs})
+    contacts = await db.contacts.find({"tenant_id": user["tenant_id"], "id": {"$in": visible_contact_ids}}, {"_id": 0}).sort("created_at", -1).to_list(5000)
     pipeline = [
-        {"$match": {"tenant_id": user["tenant_id"]}},
+        {"$match": {"tenant_id": user["tenant_id"], "phone_id": {"$in": list(user_phone_ids(user, tenant or {}))}}},
         {"$group": {"_id": "$contact_id", "count": {"$sum": 1}}},
     ]
     counts = {doc["_id"]: doc["count"] async for doc in db.conversations.aggregate(pipeline)}
@@ -770,6 +1021,13 @@ async def update_contact(contact_id: str, data: ContactPatch, user=Depends(get_c
     contact = await db.contacts.find_one({"id": contact_id, "tenant_id": user["tenant_id"]})
     if not contact:
         raise HTTPException(404, "Contact not found")
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    visible = await db.conversations.find_one({
+        "tenant_id": user["tenant_id"], "contact_id": contact_id,
+        "phone_id": {"$in": list(user_phone_ids(user, tenant or {}))},
+    }, {"_id": 1})
+    if not visible:
+        raise HTTPException(404, "Contact not found")
     updates = {}
     if data.name is not None:
         updates["name"] = data.name.strip() or contact["phone"]
@@ -779,11 +1037,16 @@ async def update_contact(contact_id: str, data: ContactPatch, user=Depends(get_c
         updates["notes"] = data.notes
     if updates:
         await db.contacts.update_one({"id": contact_id}, {"$set": updates})
-    return await db.contacts.find_one({"id": contact_id}, {"_id": 0})
+    updated = await db.contacts.find_one({"id": contact_id}, {"_id": 0})
+    if user.get("role") != "admin":
+        updated["phone"] = mask_phone(updated.get("phone"))
+    return updated
 
 
 @api_router.delete("/contacts/{contact_id}")
 async def delete_contact(contact_id: str, user=Depends(get_current_user)):
+    if user.get("role") != "admin":
+        raise HTTPException(403, "Admin role required")
     contact = await db.contacts.find_one({"id": contact_id, "tenant_id": user["tenant_id"]}, {"_id": 0})
     if not contact:
         raise HTTPException(404, "Contact not found")
@@ -810,6 +1073,7 @@ async def delete_contact(contact_id: str, user=Depends(get_current_user)):
 
 @api_router.get("/team")
 async def list_team(user=Depends(get_current_user)):
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
     members = await db.users.find({"tenant_id": user["tenant_id"]}, {"_id": 0, "password_hash": 0}).sort("created_at", 1).to_list(500)
     pipeline = [
         {"$match": {"tenant_id": user["tenant_id"], "assigned_to": {"$ne": None}}},
@@ -818,6 +1082,7 @@ async def list_team(user=Depends(get_current_user)):
     counts = {doc["_id"]: doc["count"] async for doc in db.conversations.aggregate(pipeline)}
     for m in members:
         m["assigned_count"] = counts.get(m["id"], 0)
+        m["phone_ids"] = list(user_phone_ids(m, tenant or {}))
     return members
 
 
@@ -846,6 +1111,19 @@ async def update_member_role(user_id: str, data: RolePatch, admin=Depends(requir
         raise HTTPException(404, "Member not found")
     await db.users.update_one({"id": user_id}, {"$set": {"role": data.role}})
     return public_user({**member, "role": data.role})
+
+
+@api_router.patch("/team/{user_id}/phones")
+async def update_member_phones(user_id: str, data: PhoneAccessPatch, admin=Depends(require_admin)):
+    tenant = await db.tenants.find_one({"id": admin["tenant_id"]})
+    known = {p["id"] for p in tenant_phones(tenant or {})}
+    if any(phone_id not in known for phone_id in data.phone_ids):
+        raise HTTPException(400, "Select only connected phone numbers")
+    member = await db.users.find_one({"id": user_id, "tenant_id": admin["tenant_id"]})
+    if not member:
+        raise HTTPException(404, "Member not found")
+    await db.users.update_one({"id": user_id}, {"$set": {"phone_ids": data.phone_ids}})
+    return {"id": user_id, "phone_ids": data.phone_ids}
 
 
 @api_router.delete("/team/{user_id}")
@@ -901,7 +1179,7 @@ async def configure_evolution_webhook(instance: str, tenant_id: str, request: Re
         url = f"{proto}://{host}/api/webhook/inbound/{tenant_id}"
     resp = await evolution_request("POST", f"/webhook/set/{instance}", {"webhook": {
         "enabled": True, "url": url, "webhook_by_events": False,
-        "webhook_base64": True, "events": ["MESSAGES_UPSERT"],
+        "webhook_base64": True, "events": ["MESSAGES_UPSERT", "MESSAGES_DELETE"],
     }})
     return {"webhook_url": url, "evolution": resp}
 
@@ -926,6 +1204,38 @@ async def evolution_qrcode(request: Request, user=Depends(get_current_user)):
     if b64 and not b64.startswith("data:"):
         b64 = f"data:image/png;base64,{b64}"
     return {"state": state, "base64": b64}
+
+
+@api_router.get("/tenant/phones/{phone_id}/qrcode")
+async def phone_qrcode(phone_id: str, request: Request, admin=Depends(require_admin)):
+    tenant = await db.tenants.find_one({"id": admin["tenant_id"]})
+    phone = next((p for p in tenant_phones(tenant or {}) if p["id"] == phone_id), None)
+    if not phone:
+        raise HTTPException(404, "Phone connection not found")
+    instance = phone["instance_name"]
+    await ensure_evolution_instance(instance)
+    await configure_evolution_webhook(instance, tenant["id"], request)
+    state_resp = await evolution_request("GET", f"/instance/connectionState/{instance}")
+    state = (state_resp.get("instance") or {}).get("state") or state_resp.get("state")
+    if state == "open":
+        return {"state": "open", "base64": None}
+    resp = await evolution_request("GET", f"/instance/connect/{instance}")
+    b64 = resp.get("base64") or (resp.get("qrcode") or {}).get("base64")
+    if b64 and not b64.startswith("data:"):
+        b64 = f"data:image/png;base64,{b64}"
+    return {"state": state, "base64": b64}
+
+
+@api_router.get("/tenant/phones/{phone_id}/status")
+async def phone_status(phone_id: str, user=Depends(get_current_user)):
+    tenant = await db.tenants.find_one({"id": user["tenant_id"]})
+    if phone_id not in user_phone_ids(user, tenant or {}):
+        raise HTTPException(403, "You do not have access to this phone")
+    phone = next((p for p in tenant_phones(tenant or {}) if p["id"] == phone_id), None)
+    if not phone:
+        raise HTTPException(404, "Phone connection not found")
+    response = await evolution_request("GET", f"/instance/connectionState/{phone['instance_name']}")
+    return {"state": (response.get("instance") or {}).get("state") or response.get("state")}
 
 
 @api_router.post("/tenant/webhook/configure")
@@ -1027,6 +1337,11 @@ async def startup():
         logger.info("Seeded default tenant and admin user")
     elif not verify_password(admin_password, existing["password_hash"]):
         await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_password(admin_password)}})
+    async for tenant in db.tenants.find({"evolution_instance_name": {"$ne": ""}}):
+        await db.conversations.update_many(
+            {"tenant_id": tenant["id"], "phone_id": {"$exists": False}},
+            {"$set": {"phone_id": tenant["evolution_instance_name"]}},
+        )
 
 
 @app.on_event("shutdown")
